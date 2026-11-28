@@ -1,6 +1,6 @@
 const supabase = require('../config/supabase');
 const { todayKey } = require('../lib/vencimientos');
-const { MEDIOS, tablaNoExiste, falteTipoSaldo } = require('../lib/pagos');
+const { MEDIOS, tablaNoExiste, falteTipoSaldo, registrarPagoRenovacion } = require('../lib/pagos');
 
 const SELECT = 'id, tipo, estado, monto, medio, fecha, fecha_pagado, id_usuario, proveedor, detalle, notas, created_at, usuario(nombre, numero_telefono)';
 
@@ -25,6 +25,20 @@ function sinTabla(res) {
 }
 
 const pagosController = {};
+
+// Pago de una venta nueva (al asignar un cliente a una cuenta). El cliente ya
+// quedó asignado, así que nunca responde error: si algo falla devuelve un aviso.
+pagosController.registrarVenta = async (req, res) => {
+    try {
+        const { id_usuario, pago } = req.body || {};
+        if (!id_usuario) return res.status(400).json({ error: 'Falta el cliente de la venta.' });
+        const aviso = await registrarPagoRenovacion(supabase, pago, { tipo: 'cobro', idUsuario: id_usuario, venta: true });
+        res.status(200).json({ mensaje: 'Venta registrada', ...(aviso ? { aviso } : {}) });
+    } catch (error) {
+        console.error('Error registrando el pago de la venta:', error);
+        res.status(200).json({ aviso: 'Se asignó, pero el pago de la venta no se pudo guardar. Revisa el registro de errores.' });
+    }
+};
 
 // Movimientos de un mes: lo que entró/salió ese mes y lo fiado en ese mes
 pagosController.listarMes = async (req, res) => {

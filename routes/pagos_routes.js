@@ -7,6 +7,7 @@ router.get('/', verificarAdmin, pagosController.listarMes);
 router.get('/pendientes', verificarAdmin, pagosController.pendientes);
 router.get('/cliente/:idUsuario', verificarAdmin, pagosController.deCliente);
 router.get('/clientes-estado', verificarAdmin, pagosController.estadoClientes);
+router.post('/venta', verificarAdmin, pagosController.registrarVenta);
 router.post('/saldo', verificarAdmin, pagosController.agregarSaldo);
 router.patch('/:id/pagado', verificarAdmin, pagosController.marcarPagado);
 router.delete('/:id', verificarAdmin, pagosController.eliminar);
