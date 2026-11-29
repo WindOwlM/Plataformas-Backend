@@ -870,19 +870,20 @@ cuentasController.actualizarPuesto = async (req, res) => {
             }
         }
 
-        const { data: puesto, error } = await supabase
-            .from('usuario_cuenta')
-            .update(actualizaciones)
-            .eq('id', puestoId)
-            .eq('id_cuenta', id)
-            .select(puestoSelect)
-            .maybeSingle();
+        // Solo marcar el perfil principal no trae otros datos: no hay nada más que guardar
+        const hayCambios = Object.keys(actualizaciones).length > 0;
+        const consulta = supabase.from('usuario_cuenta');
+        let { data: puesto, error } = hayCambios
+            ? await consulta.update(actualizaciones).eq('id', puestoId).eq('id_cuenta', id).select(puestoSelect).maybeSingle()
+            : await consulta.select(puestoSelect).eq('id', puestoId).eq('id_cuenta', id).maybeSingle();
 
         if (error) throw error;
         if (!puesto) return res.status(404).json({ error: 'Puesto no encontrado' });
 
         if (quierePrincipal) {
             await marcarComoPrincipal(supabase, id, puestoId);
+            const releido = await supabase.from('usuario_cuenta').select(puestoSelect).eq('id', puestoId).single();
+            if (!releido.error) puesto = releido.data;
         } else if (pin !== undefined) {
             await sincronizarPinDePuesto(supabase, id, puestoId, pin);
         }
