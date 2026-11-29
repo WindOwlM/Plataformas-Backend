@@ -12,6 +12,13 @@ const {
 } = require('../lib/cuentaEstado');
 const { CUENTA_PUBLIC_SELECT, VENCIMIENTOS_SELECT } = require('../lib/cuentaSelect');
 const { buildVencimientoItems } = require('../lib/vencimientos');
+const {
+    limpiarPin,
+    guardarPinPrincipal,
+    prepararNuevoPuesto,
+    marcarComoPrincipal,
+    sincronizarPinDePuesto,
+} = require('../lib/perfilPrincipal');
 
 const cuentasController = {};
 
@@ -27,6 +34,7 @@ cuentasController.crearCuenta = async (req, res) => {
             precio_costo,
             fecha_vencimiento,
             notas,
+            pin_principal,
             puestos = []
         } = req.body;
 
@@ -34,6 +42,10 @@ cuentasController.crearCuenta = async (req, res) => {
 
         if (!password) {
             return res.status(400).json({ error: 'La contraseña es obligatoria.' });
+        }
+        const pinPrincipal = limpiarPin(pin_principal);
+        if (!pinPrincipal) {
+            return res.status(400).json({ error: 'El PIN del perfil principal es obligatorio.' });
         }
 
         const puestosValidos = puestos.filter(p => p.id_usuario);
@@ -58,6 +70,7 @@ cuentasController.crearCuenta = async (req, res) => {
                 fecha_vencimiento: fecha_vencimiento || null,
                 fecha_agregado: new Date().toISOString().split('T')[0],
                 notas: notas || null,
+                pin_principal: pinPrincipal,
                 estado: 'disponible'
             }])
             .select();
@@ -71,10 +84,13 @@ cuentasController.crearCuenta = async (req, res) => {
 
         // 2. Crear los puestos en usuario_cuenta
         if (puestosValidos.length > 0) {
-            const puestosParaInsertar = puestosValidos.map(p => ({
+            // Solo uno puede estar en el perfil principal, y lleva su PIN
+            const idxPrincipal = puestosValidos.findIndex((p) => p.es_principal);
+            const puestosParaInsertar = puestosValidos.map((p, i) => ({
                 id_usuario: p.id_usuario,
                 id_cuenta: cuenta.id,
-                pin: p.pin || null,
+                es_principal: i === idxPrincipal,
+                pin: i === idxPrincipal ? pinPrincipal : (p.pin || null),
                 vencimiento_usuario: p.vencimiento_usuario || null,
                 es_combo: p.es_combo || false,
                 valor_venta: p.valor_venta || 0,
@@ -386,9 +402,11 @@ cuentasController.renovarAsignaciones = async (req, res) => {
                     .eq('id', linea.id_puesto)
                     .eq('id_cuenta', linea.id_cuenta);
                 if (error) throw error;
+                await sincronizarPinDePuesto(supabase, linea.id_cuenta, linea.id_puesto, payload.pin);
                 afectadas.add(linea.id_cuenta);
             } else {
                 await asegurarCupo(supabase, linea.id_cuenta, 1);
+                const perfil = await prepararNuevoPuesto(supabase, linea.id_cuenta, { pin: payload.pin });
                 // Las notas viajan con el cliente (desde su puesto anterior o desde por ubicar)
                 let notas = actual?.notas || null;
                 if (!actual && linea.id_por_ubicar) {
@@ -405,6 +423,7 @@ cuentasController.renovarAsignaciones = async (req, res) => {
                         id_usuario,
                         id_cuenta: linea.id_cuenta,
                         ...payload,
+                        ...perfil,
                         notas,
                         fecha_venta: new Date().toISOString(),
                     }]);
@@ -486,12 +505,13 @@ cuentasController.actualizarCuenta = async (req, res) => {
             fecha_vencimiento,
             notas,
             contrasena,
+            pin_principal,
             puestos = []
         } = req.body;
 
         const { data: cuentaActual, error: cuentaActualError } = await supabase
             .from('cuenta')
-            .select('id, id_plataforma, estado')
+            .select('id, id_plataforma, estado, pin_principal')
             .eq('id', id)
             .maybeSingle();
         if (cuentaActualError) throw cuentaActualError;
@@ -499,22 +519,39 @@ cuentasController.actualizarCuenta = async (req, res) => {
 
         const existingPuestosResult = await supabase
             .from('usuario_cuenta')
-            .select('id, estado, fecha_venta')
+            .select('id, estado, fecha_venta, es_principal')
             .eq('id_cuenta', id);
         if (existingPuestosResult.error) throw existingPuestosResult.error;
 
         const existingPorId = new Map((existingPuestosResult.data || []).map((p) => [p.id, p]));
 
+        const pinPrincipal = pin_principal !== undefined
+            ? limpiarPin(pin_principal)
+            : limpiarPin(cuentaActual.pin_principal);
+        if (pin_principal !== undefined && !pinPrincipal) {
+            return res.status(400).json({ error: 'El PIN del perfil principal es obligatorio.' });
+        }
+        // Quién queda en el perfil principal (máximo uno). Si el formulario no lo
+        // dice, se respeta lo que ya estaba guardado.
+        const listaPuestos = (Array.isArray(puestos) ? puestos : []).filter((p) => p.id_usuario);
+        const traeMarca = listaPuestos.some((p) => p.es_principal !== undefined);
+        const principalElegido = traeMarca
+            ? listaPuestos.find((p) => p.es_principal && String(p.estado || 'activa').toLowerCase() !== 'cortado')
+                || listaPuestos.find((p) => p.es_principal)
+            : null;
+
         // Un puesto sin cliente se trata como eliminado (no se guarda vacío).
-        const puestosParaProcesar = (Array.isArray(puestos) ? puestos : [])
-            .filter((p) => p.id_usuario)
+        const puestosParaProcesar = listaPuestos
             .map((p) => {
                 const actual = p.id ? existingPorId.get(p.id) : null;
+                const esPrincipal = traeMarca ? p === principalElegido : !!actual?.es_principal;
+                const activo = String(p.estado || actual?.estado || 'activa').toLowerCase() !== 'cortado';
                 return {
                     ...(actual ? { id: p.id } : {}),
                     id_usuario: p.id_usuario,
                     id_cuenta: id,
-                    pin: p.pin || null,
+                    es_principal: esPrincipal,
+                    pin: (esPrincipal && activo && pinPrincipal) || p.pin || null,
                     vencimiento_usuario: p.vencimiento_usuario || null,
                     es_combo: p.es_combo || false,
                     valor_venta: p.valor_venta || 0,
@@ -557,6 +594,7 @@ cuentasController.actualizarCuenta = async (req, res) => {
         if (fecha_vencimiento !== undefined) actualizaciones.fecha_vencimiento = fecha_vencimiento || null;
         if (notas !== undefined) actualizaciones.notas = notas;
         if (contrasena) actualizaciones.contrasena = contrasena;
+        if (pin_principal !== undefined) actualizaciones.pin_principal = pinPrincipal;
 
         const { data, error } = await supabase
             .from('cuenta')
@@ -731,6 +769,8 @@ const puestoSelect = `
     notas,
     estado,
     fecha_venta,
+    es_principal,
+    posicion,
     usuario ( nombre, numero_telefono )
 `;
 
@@ -744,6 +784,7 @@ cuentasController.crearPuesto = async (req, res) => {
             es_combo = false,
             valor_venta = 0,
             notas,
+            es_principal,
         } = req.body;
 
         if (!id_usuario) {
@@ -761,13 +802,15 @@ cuentasController.crearPuesto = async (req, res) => {
         }
 
         await asegurarCupo(supabase, id, 1);
+        const perfil = await prepararNuevoPuesto(supabase, id, { principal: es_principal, pin });
 
         const { data: puesto, error } = await supabase
             .from('usuario_cuenta')
             .insert([{
                 id_usuario,
                 id_cuenta: id,
-                pin: pin || null,
+                es_principal: perfil.es_principal,
+                pin: perfil.pin,
                 vencimiento_usuario: vencimiento_usuario || null,
                 es_combo: !!es_combo,
                 valor_venta: parseFloat(valor_venta) || 0,
@@ -811,6 +854,7 @@ cuentasController.actualizarPuesto = async (req, res) => {
         if (valor_venta !== undefined) actualizaciones.valor_venta = parseFloat(valor_venta) || 0;
         if (notas !== undefined) actualizaciones.notas = notas || null;
         if (estado !== undefined) actualizaciones.estado = estado;
+        const quierePrincipal = req.body.es_principal === true;
 
         // Deshacer recordatorio: vuelve a ocupar puesto, así que revisamos el cupo
         if (estado !== undefined && String(estado).toLowerCase() !== 'cortado') {
@@ -836,6 +880,12 @@ cuentasController.actualizarPuesto = async (req, res) => {
 
         if (error) throw error;
         if (!puesto) return res.status(404).json({ error: 'Puesto no encontrado' });
+
+        if (quierePrincipal) {
+            await marcarComoPrincipal(supabase, id, puestoId);
+        } else if (pin !== undefined) {
+            await sincronizarPinDePuesto(supabase, id, puestoId, pin);
+        }
 
         const aviso = await avisoSobrecupo(supabase, [id]);
         res.status(200).json({ mensaje: 'Puesto actualizado', puesto, ...(aviso ? { aviso } : {}) });
@@ -889,6 +939,30 @@ cuentasController.eliminarPuesto = async (req, res) => {
     }
 };
 
+// Cambiar solo el PIN del perfil principal (sin tocar los clientes)
+cuentasController.actualizarPinPrincipal = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const pin = limpiarPin(req.body?.pin_principal);
+        if (!pin) {
+            return res.status(400).json({ error: 'Escribe el PIN del perfil principal.' });
+        }
+        const { data: cuenta, error } = await supabase
+            .from('cuenta')
+            .select('id')
+            .eq('id', id)
+            .maybeSingle();
+        if (error) throw error;
+        if (!cuenta) return res.status(404).json({ error: 'Cuenta no encontrada' });
+
+        await guardarPinPrincipal(supabase, id, pin);
+        res.status(200).json({ mensaje: 'PIN del perfil principal guardado', pin_principal: pin });
+    } catch (error) {
+        console.error('Error guardando PIN principal:', error);
+        res.status(error.status || 500).json({ error: error.message });
+    }
+};
+
 cuentasController.reubicarPuesto = async (req, res) => {
     try {
         const { id, puestoId } = req.params;
@@ -937,13 +1011,15 @@ cuentasController.reubicarPuesto = async (req, res) => {
         }
 
         await asegurarCupo(supabase, id_cuenta, 1);
+        const perfil = await prepararNuevoPuesto(supabase, id_cuenta, { pin: puesto.pin });
 
         const { error: insertError } = await supabase
             .from('usuario_cuenta')
             .insert([{
                 id_usuario: puesto.id_usuario,
                 id_cuenta,
-                pin: puesto.pin || null,
+                es_principal: perfil.es_principal,
+                pin: perfil.pin,
                 vencimiento_usuario: puesto.vencimiento_usuario || null,
                 es_combo: !!puesto.es_combo,
                 valor_venta: parseFloat(puesto.valor_venta) || 0,
