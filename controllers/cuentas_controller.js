@@ -551,7 +551,8 @@ cuentasController.actualizarCuenta = async (req, res) => {
                     id_usuario: p.id_usuario,
                     id_cuenta: id,
                     es_principal: esPrincipal,
-                    pin: (esPrincipal && activo && pinPrincipal) || p.pin || null,
+                    // El PIN del cliente manda; sin PIN, toma el del perfil principal
+                    pin: limpiarPin(p.pin) || (esPrincipal && activo ? pinPrincipal : null),
                     vencimiento_usuario: p.vencimiento_usuario || null,
                     es_combo: p.es_combo || false,
                     valor_venta: p.valor_venta || 0,
@@ -595,6 +596,12 @@ cuentasController.actualizarCuenta = async (req, res) => {
         if (notas !== undefined) actualizaciones.notas = notas;
         if (contrasena) actualizaciones.contrasena = contrasena;
         if (pin_principal !== undefined) actualizaciones.pin_principal = pinPrincipal;
+        // El perfil principal queda con el PIN del cliente que está en él
+        const principalActivo = puestosParaProcesar.find((p) => p.es_principal && esPuestoQueOcupa(p))
+            || puestosParaProcesar.find((p) => p.es_principal && String(p.estado || '').toLowerCase() !== 'cortado');
+        if (principalActivo?.pin && principalActivo.pin !== limpiarPin(cuentaActual.pin_principal)) {
+            actualizaciones.pin_principal = principalActivo.pin;
+        }
 
         const { data, error } = await supabase
             .from('cuenta')
